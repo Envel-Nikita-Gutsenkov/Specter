@@ -140,7 +140,22 @@ impl RecorderEngine {
         let temp_path = folder.join(segment_file_name(&base_name, temp_ext, 0));
 
         let (child, reader, system_audio) =
-            Self::spawn(config, &temp_path, app.clone(), Arc::clone(&self.level))?;
+            match Self::spawn(config, &temp_path, app.clone(), Arc::clone(&self.level)) {
+                Ok(res) => res,
+                Err(err)
+                    if config.mode == "video"
+                        && config.capture_source.starts_with("screen:")
+                        && config.capture_backend != "gdi" =>
+                {
+                    let mut fallback = config.clone();
+                    fallback.capture_backend = "gdi".to_string();
+                    Self::spawn(&fallback, &temp_path, app.clone(), Arc::clone(&self.level))
+                        .map_err(|fallback_err| {
+                            anyhow::anyhow!("{} (GDI fallback also failed: {})", err, fallback_err)
+                        })?
+                }
+                Err(err) => return Err(err),
+            };
 
         *self.child.lock().unwrap() = Some(child);
         *self.reader.lock().unwrap() = reader;
@@ -183,7 +198,22 @@ impl RecorderEngine {
             .join(segment_file_name(&base_name, temp_ext, next_index));
 
         let (child, reader, system_audio) =
-            Self::spawn(config, &temp_path, app.clone(), Arc::clone(&self.level))?;
+            match Self::spawn(config, &temp_path, app.clone(), Arc::clone(&self.level)) {
+                Ok(res) => res,
+                Err(err)
+                    if config.mode == "video"
+                        && config.capture_source.starts_with("screen:")
+                        && config.capture_backend != "gdi" =>
+                {
+                    let mut fallback = config.clone();
+                    fallback.capture_backend = "gdi".to_string();
+                    Self::spawn(&fallback, &temp_path, app.clone(), Arc::clone(&self.level))
+                        .map_err(|fallback_err| {
+                            anyhow::anyhow!("{} (GDI fallback also failed: {})", err, fallback_err)
+                        })?
+                }
+                Err(err) => return Err(err),
+            };
         *self.system_audio.lock().unwrap() = system_audio;
 
         // The new source is live: stop the previous process and keep its output as
@@ -272,25 +302,27 @@ impl RecorderEngine {
         let mut stderr = child.stderr.take();
         let stdout = child.stdout.take();
 
-        // Surface early failures (bad device name, unsupported encoder, ...) instead of
-        // leaving the UI in a fake recording state.
-        std::thread::sleep(Duration::from_millis(300));
-        if let Some(status) = child.try_wait()? {
-            let log = if audio_enabled {
-                let mut buffer = String::new();
-                if let Some(mut pipe) = stderr.take() {
-                    let _ = pipe.read_to_string(&mut buffer);
-                }
-                buffer
-            } else {
-                fs::read_to_string(&log_file).unwrap_or_default()
-            };
-            let _ = fs::remove_file(temp_path);
-            bail!(
-                "FFmpeg exited immediately ({}). {}",
-                status,
-                tail(&log, 700)
-            );
+        // Surface early failures (bad device name, unsupported encoder, ddagrab
+        // output mismatch, ...) instead of leaving the UI in a fake recording state.
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(status) = child.try_wait()? {
+                let log = if audio_enabled {
+                    let mut buffer = String::new();
+                    if let Some(mut pipe) = stderr.take() {
+                        let _ = pipe.read_to_string(&mut buffer);
+                    }
+                    buffer
+                } else {
+                    fs::read_to_string(&log_file).unwrap_or_default()
+                };
+                let _ = fs::remove_file(temp_path);
+                bail!(
+                    "FFmpeg exited immediately ({}). {}",
+                    status,
+                    tail(&log, 700)
+                );
+            }
         }
 
         let mut meter: Option<JoinHandle<()>> = None;

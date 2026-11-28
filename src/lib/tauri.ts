@@ -13,6 +13,11 @@ function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export async function getDebugLog(): Promise<string> {
+  if (!isTauri()) return "No debug log in browser mode.";
+  return await invoke<string>("get_debug_log");
+}
+
 export async function startBuffer(settings: Settings): Promise<void> {
   if (!isTauri()) return;
   await invoke<void>("start_buffer", { settings });

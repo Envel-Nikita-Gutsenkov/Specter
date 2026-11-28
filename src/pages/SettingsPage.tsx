@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import HotkeyInput from "../components/HotkeyInput";
 import type { Settings, Monitor, WindowInfo } from "../lib/types";
-import { saveSettings, getMonitors, getWindows } from "../lib/tauri";
+import { saveSettings, getMonitors, getWindows, getDebugLog } from "../lib/tauri";
 import { open } from "@tauri-apps/plugin-dialog";
 
 interface Props {
@@ -42,6 +42,7 @@ function SettingsGroup({ title, children }: { title: string; children: React.Rea
 export default function SettingsPage({ settings, onSave, onCancel }: Props) {
   const [draft, setDraft] = useState<Settings>({ ...settings });
   const [monitors, setMonitors] = useState<Monitor[]>([]);
+  const [debugLog, setDebugLog] = useState<string | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -506,6 +507,37 @@ export default function SettingsPage({ settings, onSave, onCancel }: Props) {
       </SettingsGroup>
 
       {saveError && <div className="settings-save-error">Could not save: {saveError}</div>}
+      <section className="settings-section card">
+        <div className="section-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <span>Debug Logs</span>
+          <button
+            className="btn btn-secondary"
+            type="button"
+            onClick={async () => setDebugLog(await getDebugLog())}
+          >
+            {debugLog === null ? "Show Logs" : "Refresh"}
+          </button>
+        </div>
+        {debugLog !== null && (
+          <pre
+            style={{
+              marginTop: 8,
+              maxHeight: 180,
+              overflow: "auto",
+              padding: 10,
+              borderRadius: 6,
+              background: "rgba(0,0,0,0.35)",
+              fontSize: 11,
+              lineHeight: 1.4,
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {debugLog}
+          </pre>
+        )}
+      </section>
+
       <div className="settings-actions">
         <button className="pill-btn pill-btn-ghost" onClick={onCancel}>
           Cancel

@@ -180,6 +180,19 @@ fn app_hide(app: AppHandle) {
 }
 
 #[tauri::command]
+fn get_debug_log() -> String {
+    let path = std::env::temp_dir().join("specter_recorder_ffmpeg.log");
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            let lines: Vec<&str> = content.lines().collect();
+            let start = lines.len().saturating_sub(150);
+            lines[start..].join("\n")
+        }
+        Err(_) => "No debug log found yet.".to_string(),
+    }
+}
+
+#[tauri::command]
 fn app_minimize(app: AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.minimize();
@@ -418,6 +431,7 @@ pub fn run() {
             stop_audio_meter,
             capture_preview,
             get_audio_devices,
+            get_debug_log,
             app_minimize,
             app_hide,
             app_close,
