@@ -576,21 +576,25 @@ pub fn desktop_capture_args(
 
         if is_screen && use_dda {
             let index: usize = capture_source["screen:".len()..].parse().unwrap_or(0);
-            // Desktop Duplication identifies monitors by DXGI output index, not by
-            // screen offset, so no `offset_x`/`offset_y` is needed or accepted.
-            let graph = format!(
-                "ddagrab=output_idx={}:framerate={}:draw_mouse={}",
-                index, fps, mouse
-            );
-            return DesktopCapture {
-                args: vec![
-                    "-f".to_string(),
-                    "lavfi".to_string(),
-                    "-i".to_string(),
-                    graph,
-                ],
-                hardware_frames: true,
-            };
+            if index == 0 {
+                // Desktop Duplication identifies monitors by DXGI output index, not by
+                // screen offset, so no `offset_x`/`offset_y` is needed or accepted.
+                // Secondary monitors (`index > 0`) may live on another adapter or have
+                // a different DXGI order, so they use `gdigrab` with explicit rects.
+                let graph = format!(
+                    "ddagrab=output_idx={}:framerate={}:draw_mouse={}",
+                    index, fps, mouse
+                );
+                return DesktopCapture {
+                    args: vec![
+                        "-f".to_string(),
+                        "lavfi".to_string(),
+                        "-i".to_string(),
+                        graph,
+                    ],
+                    hardware_frames: true,
+                };
+            }
         }
 
         let mut args: Vec<String> = vec![
