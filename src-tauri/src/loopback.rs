@@ -139,9 +139,9 @@ mod windows_impl {
         ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    /// Room for about ten seconds of stereo PCM, so a momentarily busy FFmpeg never
-    /// stalls the capture thread.
-    const PIPE_BUFFER: u32 = SAMPLE_RATE * CHANNELS as u32 * 2 * 10;
+    /// Room for two seconds of stereo PCM, so a momentarily busy FFmpeg never
+    /// stalls the capture thread without building up multi-second audio lag.
+    const PIPE_BUFFER: u32 = SAMPLE_RATE * CHANNELS as u32 * 2 * 2;
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
