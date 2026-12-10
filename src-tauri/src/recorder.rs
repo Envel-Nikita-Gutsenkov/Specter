@@ -25,12 +25,20 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const AUDIO_METER_FILTER: &str =
     "astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:direct=1";
 
-/// Audio processing applied before metering. `aresample=async` stretches or pads
-/// by whole samples to keep audio locked to the wall clock, so audio continues
-/// cleanly even when the video capture path drops frames or stalls. Audio is the
-/// source of truth for sync: video frames may be lost, audio must not be.
+/// Audio processing applied before metering. `asetpts` rebases each stream so
+/// its first frame sits at PTS 0: a raw PCM pipe gets a wall-clock start time
+/// (≈1.7e9 s) while `dshow` reports a small relative clock, and `amix` would
+/// otherwise never align the two — the loopback audio stayed buffered forever
+/// and "Both" mode ended up containing the microphone only. `aresample=async`
+/// then stretches or pads by whole samples to keep audio locked to the wall
+/// clock, so audio continues cleanly even when the video path drops frames.
+/// Audio is the source of truth for sync: video frames may be lost, audio must
+/// not be.
 fn audio_processing_filter() -> String {
-    format!("aresample=async=1:first_pts=0,{}", AUDIO_METER_FILTER)
+    format!(
+        "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,{}",
+        AUDIO_METER_FILTER
+    )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -304,7 +312,8 @@ impl RecorderEngine {
 
         // Surface early failures (bad device name, unsupported encoder, ddagrab
         // output mismatch, ...) instead of leaving the UI in a fake recording state.
-        for _ in 0..8 {
+        // Break early as soon as FFmpeg writes data to `temp_path`.
+        for _ in 0..25 {
             std::thread::sleep(Duration::from_millis(100));
             if let Some(status) = child.try_wait()? {
                 let log = if audio_enabled {
@@ -316,6 +325,12 @@ impl RecorderEngine {
                 } else {
                     fs::read_to_string(&log_file).unwrap_or_default()
                 };
+                
+                
+           
+
+
+
                 let _ = fs::remove_file(temp_path);
                 bail!(
                     "FFmpeg exited immediately ({}). {}",
@@ -323,11 +338,17 @@ impl RecorderEngine {
                     tail(&log, 700)
                 );
             }
+            if fs::metadata(temp_path).map(|m| m.len() > 0).unwrap_or(false) {
+                break;
+            }
         }
 
         let mut meter: Option<JoinHandle<()>> = None;
         if let Some(stdout) = stdout {
-            Self::spawn_load_monitor(stdout, app.clone(), config.fps);
+            // Audio-only captures have no video stream, so Frame-rate and dropped
+            // frame counts are meaningless there (FFmpeg always reports 0 fps).
+            let has_video = config.mode == "video";
+            Self::spawn_load_monitor(stdout, app.clone(), config.fps, has_video);
         }
         if let Some(stderr) = stderr {
             let app_handle = app;
@@ -376,7 +397,12 @@ impl RecorderEngine {
     /// what happens when a GPU encoder is saturated (for example while Discord also
     /// encodes a screen share). The average `fps` reported by FFmpeg includes start-up
     /// time, so it is not used as a trigger.
-    fn spawn_load_monitor(stdout: std::process::ChildStdout, app: AppHandle, target_fps: u32) {
+    fn spawn_load_monitor(
+        stdout: std::process::ChildStdout,
+        app: AppHandle,
+        target_fps: u32,
+        has_video: bool,
+    ) {
         let target_fps = target_fps.max(1) as f32;
         std::thread::Builder::new()
             .name("specter-recorder-load".to_string())
@@ -386,6 +412,8 @@ impl RecorderEngine {
                 let mut speed = 1.0f32;
                 let mut frames = 0.0f32;
                 let mut duplicated = 0.0f32;
+                let mut dropped = 0u64;
+                let mut prev_dropped = 0u64;
                 let mut blocks = 0u32;
                 let mut slow_streak = 0u32;
                 let mut healthy_streak = 0u32;
@@ -394,6 +422,18 @@ impl RecorderEngine {
 
                 // Let the UI drop a warning left over from a previous segment.
                 let _ = app.emit("recorder-warning", String::new());
+
+                // Without a video stream there is nothing to drop: FFmpeg reports
+                // `fps=0` for audio-only output, so the starvation checks below
+                // would fire on every capture. Keep the pipe drained and stop.
+                if !has_video {
+                    for line in reader.lines() {
+                        if line.is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
 
                 for line in reader.lines() {
                     let Ok(line) = line else { break };
@@ -422,6 +462,11 @@ impl RecorderEngine {
                                 duplicated = parsed;
                             }
                         }
+                        "drop_frames" => {
+                            if let Ok(parsed) = value.trim().parse::<u64>() {
+                                dropped = parsed;
+                            }
+                        }
                         "progress" => {
                             // The first reports are dominated by codec/capture start-up,
                             // and FFmpeg's `fps` is an average, so it needs several
@@ -446,8 +491,10 @@ impl RecorderEngine {
                             // rate: the first blocks are dominated by encoder
                             // start-up, where `speed` is meaningless.
                             let encoding_is_late = blocks > 4 && encoder_is_struggling(speed);
+                            let dropping_frames = blocks > 4 && dropped > prev_dropped;
+                            prev_dropped = dropped;
                             let low_rate = blocks > 10 && capture_is_starving(real_fps, target_fps);
-                            if encoding_is_late || low_rate {
+                            if encoding_is_late || dropping_frames || low_rate {
                                 slow_streak += 1;
                                 healthy_streak = 0;
                                 let due = last_warn
@@ -687,8 +734,13 @@ impl RecorderEngine {
                 // Only the audio is mixed in the complex graph. Keeping the video
                 // path on `-vf` matters: mixing inside the complex graph starved
                 // the capture just like reading the video input first did.
+                // Each input is rebased to start at PTS 0 *before* mixing: the
+                // microphone and the loopback pipe run on unrelated clocks, and
+                // `amix` aligns by PTS, so a shared origin is required or one
+                // source is buffered indefinitely and silently dropped.
                 let graph = format!(
-                    "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0,{}[aout]",
+                    "[0:a]asetpts=PTS-STARTPTS[l];[1:a]asetpts=PTS-STARTPTS[r];\
+                     [l][r]amix=inputs=2:duration=longest:normalize=0,{}[aout]",
                     audio_filter
                 );
                 args.extend(["-filter_complex".to_string(), graph]);
@@ -1285,8 +1337,10 @@ fn append_video_input(args: &mut Vec<String>, _config: &RecordingConfig, fps: &s
 fn audio_input_args(device: &str) -> Vec<String> {
     if loopback::is_pipe_path(device) {
         // Raw PCM from the WASAPI loopback thread: the stream has no container and
-        // no timestamps of its own, so the format is declared explicitly.
+        // no timestamps of its own, so declare format and wallclock timestamps.
         return vec![
+            "-use_wallclock_as_timestamps".to_string(),
+            "1".to_string(),
             "-f".to_string(),
             "s16le".to_string(),
             "-ar".to_string(),
@@ -1300,6 +1354,8 @@ fn audio_input_args(device: &str) -> Vec<String> {
     vec![
         "-f".to_string(),
         "dshow".to_string(),
+        "-audio_buffer_size".to_string(),
+        "20".to_string(),
         "-i".to_string(),
         format!("audio={}", device),
     ]
@@ -1699,7 +1755,9 @@ mod tests {
             .iter()
             .find(|arg| arg.contains("amix=inputs=2"))
             .expect("both sources must be mixed");
-        assert!(graph.contains("[0:a][1:a]"));
+        assert!(graph.contains("[0:a]asetpts=PTS-STARTPTS[l]"));
+        assert!(graph.contains("[1:a]asetpts=PTS-STARTPTS[r]"));
+        assert!(graph.contains("[l][r]amix=inputs=2"));
         assert!(graph.contains("RMS_level"));
         assert!(args.contains(&"[aout]".to_string()));
         assert!(args.contains(&"2:v".to_string()));
