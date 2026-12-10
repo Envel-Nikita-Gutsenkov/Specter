@@ -510,13 +510,40 @@ export default function SettingsPage({ settings, onSave, onCancel }: Props) {
       <section className="settings-section card">
         <div className="section-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span>Debug Logs</span>
-          <button
-            className="btn btn-secondary"
-            type="button"
-            onClick={async () => setDebugLog(await getDebugLog())}
-          >
-            {debugLog === null ? "Show Logs" : "Refresh"}
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            {debugLog !== null && (
+              <button
+                type="button"
+                style={{
+                  background: "rgba(255,255,255,0.08)",
+                  color: "var(--text-primary, #fff)",
+                  border: "1px solid rgba(255,255,255,0.14)",
+                  borderRadius: 6,
+                  padding: "4px 10px",
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+                onClick={() => navigator.clipboard.writeText(debugLog)}
+              >
+                Copy
+              </button>
+            )}
+            <button
+              type="button"
+              style={{
+                background: "rgba(255,255,255,0.08)",
+                color: "var(--text-primary, #fff)",
+                border: "1px solid rgba(255,255,255,0.14)",
+                borderRadius: 6,
+                padding: "4px 10px",
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+              onClick={async () => setDebugLog(await getDebugLog())}
+            >
+              {debugLog === null ? "Show Logs" : "Refresh"}
+            </button>
+          </div>
         </div>
         {debugLog !== null && (
           <pre
@@ -531,6 +558,8 @@ export default function SettingsPage({ settings, onSave, onCancel }: Props) {
               lineHeight: 1.4,
               whiteSpace: "pre-wrap",
               wordBreak: "break-word",
+              userSelect: "text",
+              WebkitUserSelect: "text",
             }}
           >
             {debugLog}
