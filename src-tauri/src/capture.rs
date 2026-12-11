@@ -140,9 +140,13 @@ impl CaptureEngine {
     }
 
     pub fn stop(&self) -> anyhow::Result<()> {
-        if self.is_recording_to_disk() {
-            let _ = self.stop_disk_recording();
-        }
+        // Finalize any in-progress disk recording first; its result is surfaced to
+        // the caller instead of being silently dropped.
+        let finalize = if self.is_recording_to_disk() {
+            self.stop_disk_recording().map(|_| ()).err()
+        } else {
+            None
+        };
         if let Some(mut sup) = self.supervisor.lock().unwrap().take() {
             sup.terminate();
         }
@@ -159,7 +163,10 @@ impl CaptureEngine {
             }
             *b = None;
         }
-        Ok(())
+        match finalize {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -242,38 +249,39 @@ impl CaptureEngine {
         Ok(rec.final_path.to_string_lossy().to_string())
     }
 
+    /// Write the current replay window to a real file and return its path.
+    ///
+    /// Every invocation must yield a file on disk immediately: an "instant
+    /// replay" save that only starts an ongoing disk recording and defers the
+    /// actual file until some later stop (or never, if the app is closed) is
+    /// indistinguishable from data loss. `continue_recording` therefore only
+    /// controls whether buffering keeps running after the file is written.
     pub fn save_clip(&self, continue_recording: bool) -> anyhow::Result<String> {
-        if continue_recording {
-            if self.is_recording_to_disk() {
-                let final_path = self.stop_disk_recording()?;
-                Ok(final_path)
-            } else {
-                let path = self.start_disk_recording()?;
-                Ok(format!("RECORDING_STARTED:{}", path))
-            }
-        } else {
-            if self.is_recording_to_disk() {
-                let final_path = self.stop_disk_recording()?;
+        if self.is_recording_to_disk() {
+            let final_path = self.stop_disk_recording()?;
+            if !continue_recording {
                 self.stop()?;
-                Ok(final_path)
-            } else {
-                let output_folder = {
-                    let settings = self.settings.lock().unwrap();
-                    let s = settings.as_ref().context("No settings configured")?;
-                    s.output_folder.clone()
-                };
-
-                let final_path = {
-                    let mut buf = self.buffer.lock().unwrap();
-                    let inner = buf.as_mut().context("No active replay buffer")?;
-                    inner.flush_pending(Self::current_timestamp());
-                    StorageManager::save_atomic(inner, &output_folder)?
-                };
-
-                self.stop()?;
-                Ok(final_path)
             }
+            return Ok(final_path);
         }
+
+        let output_folder = {
+            let settings = self.settings.lock().unwrap();
+            let s = settings.as_ref().context("No settings configured")?;
+            s.output_folder.clone()
+        };
+
+        let final_path = {
+            let mut buf = self.buffer.lock().unwrap();
+            let inner = buf.as_mut().context("No active replay buffer")?;
+            inner.flush_pending(Self::current_timestamp());
+            StorageManager::save_atomic(inner, &output_folder)?
+        };
+
+        if !continue_recording {
+            self.stop()?;
+        }
+        Ok(final_path)
     }
 
     pub fn get_stats(&self) -> BufferStats {
@@ -762,26 +770,21 @@ mod tests {
         assert!(stats.used_mb > 0.0);
         assert_eq!(stats.duration_seconds, 2.5);
 
-        let start_res = engine
+        // Save + Continue must write a real file immediately while keeping the
+        // buffer alive, never deferring the artifact to a later stop.
+        let first_path = engine
             .save_clip(true)
-            .expect("First Save + Continue must start disk recording");
-        assert!(start_res.starts_with("RECORDING_STARTED:"));
-        assert!(engine.is_recording_to_disk());
-
-        let stats_rec = engine.get_stats();
-        assert!(stats_rec.is_recording_to_disk);
-        assert!(stats_rec.duration_seconds >= 2.5);
-
-        let saved_path = engine
-            .save_clip(true)
-            .expect("Second Save + Continue must stop recording and finalize file");
+            .expect("Save + Continue must write a file immediately");
+        assert!(std::path::Path::new(&first_path).exists());
+        assert!(std::fs::metadata(&first_path).unwrap().len() > 0);
         assert!(!engine.is_recording_to_disk());
-        assert!(std::path::Path::new(&saved_path).exists());
-        let file_len = std::fs::metadata(&saved_path).unwrap().len();
-        assert!(file_len > 0);
+        assert!(engine.buffer.lock().unwrap().is_some());
 
-        let stats_after = engine.get_stats();
-        assert!(!stats_after.is_recording_to_disk);
+        // A second save produces another file and still keeps buffering.
+        let second_path = engine
+            .save_clip(true)
+            .expect("Second Save + Continue must also write a file");
+        assert!(std::path::Path::new(&second_path).exists());
         assert!(engine.buffer.lock().unwrap().is_some());
 
         let _ = std::fs::remove_dir_all(&temp_dir);

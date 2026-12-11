@@ -142,11 +142,7 @@ fn get_recording_stats(state: State<AppState>) -> RecorderStats {
 }
 
 #[tauri::command]
-fn start_audio_meter(
-    audio: String,
-    mic_device: String,
-    app: AppHandle,
-) -> Result<(), String> {
+fn start_audio_meter(audio: String, mic_device: String, app: AppHandle) -> Result<(), String> {
     recorder::start_idle_meter(&audio, &mic_device, app).map_err(|e| e.to_string())
 }
 
@@ -319,6 +315,14 @@ pub fn run() {
             let recorder_setup = Arc::clone(&recorder);
             move |app| {
                 let loaded = settings::load();
+
+                // Recover any capture files left behind by a crash or forced exit
+                // before anything new starts writing to the output folder.
+                let recovered =
+                    crate::storage::StorageManager::recover_orphaned_temps(&loaded.output_folder);
+                if recovered > 0 {
+                    let _ = app.emit("recovered-files", recovered);
+                }
 
                 hotkeys::register_hotkeys(
                     app.handle(),

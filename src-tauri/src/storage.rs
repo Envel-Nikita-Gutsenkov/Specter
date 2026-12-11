@@ -28,12 +28,90 @@ impl StorageManager {
     }
 
     pub fn finalize_temp_file(temp_path: &Path, final_path: &Path) -> anyhow::Result<()> {
-        if Self::remux(temp_path, final_path, true) {
+        let remuxed = Self::remux(temp_path, final_path, true);
+        let final_ok = Self::file_is_non_empty(final_path);
+
+        if remuxed && final_ok {
             let _ = fs::remove_file(temp_path);
-            Ok(())
-        } else {
-            fs::rename(temp_path, final_path).context("Failed to finalize video file")
+            Self::log_save("finalize_temp_file", final_path, temp_path, "remux-ok");
+            return Ok(());
         }
+
+        // The remux either failed or reported success while leaving an empty/broken
+        // output. Never delete the captured temp: drop any partial output and keep
+        // the raw capture as the final (renamed) file so footage is never lost.
+        let _ = fs::remove_file(final_path);
+        fs::rename(temp_path, final_path).context("Failed to finalize video file")?;
+        Self::log_save("finalize_temp_file", final_path, temp_path, "raw-fallback");
+        Ok(())
+    }
+
+    fn file_is_non_empty(path: &Path) -> bool {
+        fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+    }
+
+    /// Appends a line to a persistent save log so a failed finalize can be
+    /// diagnosed after the fact, even when the UI reported nothing.
+    fn log_save(step: &str, final_path: &Path, temp_path: &Path, result: &str) {
+        use std::io::Write;
+        let log = std::env::temp_dir().join("specter_save.log");
+        let line = format!(
+            "[{}] {} result={} final={} ({} bytes) temp={} exists={}\n",
+            Self::format_timestamp(),
+            step,
+            result,
+            final_path.display(),
+            fs::metadata(final_path).map(|m| m.len()).unwrap_or(0),
+            temp_path.display(),
+            temp_path.exists(),
+        );
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// Renames leftover capture `.tmp` files (from a crash or forced exit) into
+    /// their playable name so a failed session is never silently discarded.
+    /// Returns the number of files recovered.
+    pub fn recover_orphaned_temps(output_folder: &str) -> usize {
+        let folder = Self::resolve_output_folder(output_folder);
+        let entries = match fs::read_dir(&folder) {
+            Ok(e) => e,
+            Err(_) => return 0,
+        };
+
+        let mut recovered = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if !name.ends_with(".tmp") {
+                continue;
+            }
+            if !Self::file_is_non_empty(&path) {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+
+            let stripped = name.trim_end_matches(".tmp");
+            let mut target = folder.join(stripped);
+            let mut n = 1;
+            while target.exists() {
+                target = folder.join(format!("{}-recovered{}", stripped, n));
+                n += 1;
+            }
+
+            if fs::rename(&path, &target).is_ok() {
+                Self::log_save("recover_orphan", &target, &path, "renamed");
+                recovered += 1;
+            }
+        }
+        recovered
     }
 
     /// Remuxes a capture container into the final MP4 without re-encoding.
@@ -110,17 +188,7 @@ impl StorageManager {
 
         let list_arg = list_path.to_str().unwrap_or_default();
         let mut remux_args = vec![
-            "-y",
-            "-fflags",
-            "+genpts",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            list_arg,
-            "-c",
-            "copy",
+            "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_arg, "-c", "copy",
         ];
         if !keep_audio {
             remux_args.push("-an");
@@ -134,7 +202,7 @@ impl StorageManager {
         ]);
         let remux_ok = Self::run_ffmpeg(&remux_args);
 
-        if remux_ok && final_path.exists() {
+        if remux_ok && Self::file_is_non_empty(&final_path) {
             let _ = fs::remove_file(&list_path);
             for segment in segments {
                 let _ = fs::remove_file(segment);
@@ -147,17 +215,7 @@ impl StorageManager {
         let fallback = final_path.with_extension("mkv");
         let _ = fs::remove_file(&fallback);
         let mut mkv_args = vec![
-            "-y",
-            "-fflags",
-            "+genpts",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            list_arg,
-            "-c",
-            "copy",
+            "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_arg, "-c", "copy",
         ];
         if !keep_audio {
             mkv_args.push("-an");
@@ -166,7 +224,7 @@ impl StorageManager {
         let mkv_ok = Self::run_ffmpeg(&mkv_args);
         let _ = fs::remove_file(&list_path);
 
-        if mkv_ok && fallback.exists() {
+        if mkv_ok && Self::file_is_non_empty(&fallback) {
             for segment in segments {
                 let _ = fs::remove_file(segment);
             }
@@ -258,6 +316,52 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "needs real ffmpeg fixture at %TEMP%/specter_fixture.mp4"]
+    fn test_save_real_fmp4_fixture_roundtrip() {
+        let fixture = std::env::temp_dir().join("specter_fixture.mp4");
+        let data = fs::read(&fixture).expect("fixture missing");
+
+        let dir = std::env::temp_dir().join("specter_test_real_fmp4");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut buf = RingBuffer::new(50, 5);
+        let now = 1_000_000.0f64;
+        let mut i = 0usize;
+        while i < data.len() {
+            let end = (i + 65536).min(data.len());
+            buf.push(&data[i..end], now + i as f64 / 1_000_000.0);
+            i = end;
+        }
+        buf.flush_pending(now + 1.0);
+
+        let saved = StorageManager::save_atomic(&buf, dir.to_str().unwrap()).unwrap();
+        let path = PathBuf::from(&saved);
+        assert!(path.exists(), "saved file missing");
+
+        let ffprobe = "C:/Program Files/ffmpeg/bin/ffprobe.exe";
+        let out = std::process::Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(&path)
+            .output()
+            .expect("ffprobe failed to run");
+        let dur: f64 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0.0);
+        eprintln!("roundtrip duration = {dur}");
+        assert!(dur > 3.0, "expected ~4s, got {dur}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_atomic_file_saving() {
         let dir = std::env::temp_dir().join("specter_test_save");
         let mut buf = RingBuffer::new(5, 5);
@@ -312,6 +416,44 @@ mod tests {
         assert_eq!(fs::read(&fallback).unwrap(), b"AAA");
         assert!(!first.exists());
         assert!(second.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_finalize_temp_file_preserves_data_on_remux_failure() {
+        let dir = std::env::temp_dir().join("specter_test_temp_finalize");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let temp = dir.join(".Specter_x.mp4.tmp");
+        let final_path = dir.join("Specter_x.mp4");
+        fs::write(&temp, b"PAYLOAD").unwrap();
+
+        // Dummy payload is not a valid container, so remux fails; the raw capture
+        // must be renamed into place instead of being deleted.
+        StorageManager::finalize_temp_file(&temp, &final_path).unwrap();
+
+        assert!(!temp.exists(), "temp should be consumed");
+        assert_eq!(fs::read(&final_path).unwrap(), b"PAYLOAD");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_recover_orphaned_temps_renames_and_drops_empty() {
+        let dir = std::env::temp_dir().join("specter_test_recover_orphans");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        let full = dir.join(".Specter_2026_0.mkv.tmp");
+        let empty = dir.join(".Specter_2026_1.mkv.tmp");
+        fs::write(&full, b"DATA").unwrap();
+        fs::write(&empty, b"").unwrap();
+
+        let recovered = StorageManager::recover_orphaned_temps(dir.to_str().unwrap());
+        assert_eq!(recovered, 1);
+        assert!(dir.join(".Specter_2026_0.mkv").exists());
+        assert!(!full.exists());
+        assert!(!empty.exists(), "empty temp should be removed");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
